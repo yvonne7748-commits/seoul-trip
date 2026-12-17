@@ -164,17 +164,22 @@ function mergeData(o){
 }
 
 /* ---------- 雲端即時同步（Firebase Realtime Database REST，免登入、免 SDK） ---------- */
+/* ↓ 把你的 Firebase Realtime Database 完整網址填在這裡（例如 https://xxxx-default-rtdb.asia-southeast1.firebasedatabase.app）
+   填好後，即使邀請連結裡的網址被截斷，也會自動使用這個資料庫。 */
 const DEFAULT_DB='';
+const okDB=u=>/^https:\/\/[a-z0-9-]+(\.[a-z0-9-]+)*\.(firebaseio\.com|firebasedatabase\.app)\/?$/i.test(String(u||''))||/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?\/?$/.test(String(u||''));
 let cloud=ls.get('seoul:sync',null);
+if(cloud&&!okDB(cloud.u)){cloud=DEFAULT_DB&&cloud.k?{u:DEFAULT_DB.replace(/\/+$/,''),k:cloud.k}:null;ls.set('seoul:sync',cloud)}
+let linkBad=false;
 const cOK=()=>cloud&&cloud.u&&cloud.k;
 const cURL=p=>cloud.u.replace(/\/+$/,'')+'/trips/'+encodeURIComponent(cloud.k)+(p?'/'+p:'')+'.json';
 const rnd=()=>{const a=new Uint8Array(9);crypto.getRandomValues(a);return [...a].map(x=>'abcdefghijkmnpqrstuvwxyz23456789'[x%32]).join('')};
 async function cReq(path,method,body){const r=await fetch(cURL(path),{method,headers:body!==undefined?{'Content-Type':'application/json'}:undefined,body:body!==undefined?JSON.stringify(body):undefined});if(!r.ok)throw new Error('HTTP '+r.status);return r.json()}
 function cloudPut(c,id,obj){if(!cOK())return;cReq(c+'/'+id,'PUT',obj).then(()=>{if(mode!=='sync'){mode='sync';draw()}}).catch(()=>{mode='offline';draw()});cReq('_t/'+c+'__'+id,'DELETE').catch(()=>{})}
 function cloudDel(c,id,t){if(!cOK())return;cReq(c+'/'+id,'DELETE').catch(()=>{});cReq('_t/'+c+'__'+id,'PUT',t).then(()=>{mode='sync';draw()}).catch(()=>{mode='offline';draw()})}
-let pulling=false;
+let pulling=false,again=false;
 async function cloudPull(){
-  if(!cOK()||pulling)return;pulling=true;
+  if(!cOK())return;if(pulling){again=true;return}pulling=true;
   try{
     const r=(await cReq('','GET'))||{};
     const o={d:{},t:{}};
@@ -187,14 +192,33 @@ async function cloudPull(){
     if(Object.keys(up).length)await cReq('','PATCH',up);
     if(mode!=='sync'){mode='sync';draw()}
   }catch(e){if(mode!=='offline'){mode='offline';draw()}}
-  pulling=false;
+  pulling=false;if(again){again=false;cloudPull()}
 }
-function cloudStart(){if(!cOK()){mode='local';return}mode='syncing';cloudPull()}
+/* 即時串流：Firebase REST 支援 Server-Sent Events，別人一改資料就立刻通知這台去拉最新版 */
+let es=null,kt=0;
+function cloudStream(){
+  if(es){es.close();es=null}
+  if(!cOK()||!window.EventSource)return;
+  try{
+    es=new EventSource(cURL(''));
+    const kick=()=>{clearTimeout(kt);kt=setTimeout(cloudPull,300)};
+    es.addEventListener('put',kick);es.addEventListener('patch',kick);
+  }catch(e){es=null}
+}
+function cloudStart(){if(!cOK()){mode='local';return}mode='syncing';cloudPull();cloudStream()}
 function inviteLink(){return location.href.split('#')[0]+'#sync='+btoa(unescape(encodeURIComponent(JSON.stringify({u:cloud.u,k:cloud.k}))))}
-function readHash(){const m=location.hash.match(/^#sync=(.+)$/);if(!m)return;try{const o=JSON.parse(decodeURIComponent(escape(atob(m[1]))));if(o.u&&o.k&&/^(https:\/\/|http:\/\/(localhost|127\.0\.0\.1))/.test(o.u)){cloud={u:o.u,k:o.k};ls.set('seoul:sync',cloud)}}catch(e){}try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}}
-function connect(){readHash();if(!cloud&&DEFAULT_DB){}cloudStart();render();setInterval(()=>{if(!document.hidden)cloudPull()},6000);document.addEventListener('visibilitychange',()=>{if(!document.hidden)cloudPull()})}
-const meta=()=>Object.assign({name:'首爾旅遊手帳',start:'2027-03-30',end:'2027-04-04',rates:{TWD:1}},store.meta.get('trip')||{});
-const rateOf=c=>c==='TWD'?1:(+((meta().rates||{})[c])||0);
+function readHash(){const m=location.hash.match(/^#sync=(.+)$/);if(!m)return;try{const o=JSON.parse(decodeURIComponent(escape(atob(m[1]))));if(o.k&&/^[a-z0-9]{6,32}$/i.test(o.k)){if(okDB(o.u)){cloud={u:o.u.replace(/\/+$/,''),k:o.k};ls.set('seoul:sync',cloud)}else if(DEFAULT_DB){cloud={u:DEFAULT_DB.replace(/\/+$/,''),k:o.k};ls.set('seoul:sync',cloud)}else linkBad=true}else linkBad=true}catch(e){linkBad=true}try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}}
+function connect(){readHash();if(!cloud&&DEFAULT_DB&&0){}cloudStart();render();loadRates();if(linkBad)setTimeout(()=>toast('邀請連結不完整（資料庫網址被截斷），請重新複製'),600);setInterval(()=>{if(!document.hidden)cloudPull()},30000);setInterval(loadRates,600000);document.addEventListener('visibilitychange',()=>{if(!document.hidden){cloudPull();loadRates();if(!es)cloudStream()}})}
+const meta=()=>{const m=Object.assign({name:'首爾旅遊手帳',start:'2027-03-30',end:'2027-04-08',rates:{TWD:1}},store.meta.get('trip')||{});if(m.start==='2027-03-30'&&m.end==='2027-04-04')m.end='2027-04-08';return m};
+/* 匯率：優先用 rates.json（GitHub Actions 定時抓臺灣銀行牌告，取「現金賣出／即期賣出」較高者），抓不到才用手動備用值 */
+let auto=ls.get('seoul:auto',null);
+async function loadRates(){
+  try{const r=await fetch('rates.json?t='+Date.now(),{cache:'no-store'});if(!r.ok)throw 0;const j=await r.json();if(j&&j.rates){auto=j;ls.set('seoul:auto',j)}}catch(e){}
+  render();return auto;
+}
+const autoRate=c=>{const a=auto&&auto.rates&&auto.rates[c];return a&&a.sell>0?+a.sell:0};
+const rateOf=c=>c==='TWD'?1:(autoRate(c)||+((meta().rates||{})[c])||0);
+const rf=n=>String(+(+n).toFixed(5));
 const saveMeta=p=>put('meta','trip',Object.assign({},meta(),p));
 
 /* ---------- helpers ---------- */
@@ -244,8 +268,14 @@ function sheet(title,fields,init,opt){
         h('div',{style:'flex:1'}),
         h('button',{class:'btn',onclick:close,text:'取消'}),
         h('button',{class:'btn dark',onclick:()=>{const o=read();const err=opt.validate&&opt.validate(o);if(err){toast(err);return}opt.onSave(o);close()},text:'儲存'}))));
-  document.body.append(mask);return {ctl,close,set:(k,val)=>{if(ctl[k+'_el'])ctl[k+'_el'].value=val}};
+  document.body.append(mask);return {ctl,close,root:mask,set:(k,val)=>{if(ctl[k+'_el'])ctl[k+'_el'].value=val}};
 }
+
+/* ---------- Google 地圖 ---------- */
+const mapQ=t=>encodeURIComponent(t+' Seoul');
+const mapUrl=x=>x.map&&/^https?:\/\//i.test(x.map)?x.map:'https://www.google.com/maps/search/?api=1&query='+mapQ(x.place||'');
+function mapLink(href,label){return h('a',{class:'chip',href,target:'_blank',rel:'noopener',onclick:e=>e.stopPropagation(),style:'text-decoration:none;color:inherit;border:1.5px solid var(--ink);background:var(--card)',text:label})}
+function routeUrl(xs){const n=xs.map(x=>x.place).filter(Boolean);if(n.length<2)return null;const q=a=>encodeURIComponent(a+' Seoul');return 'https://www.google.com/maps/dir/?api=1&origin='+q(n[0])+'&destination='+q(n[n.length-1])+(n.length>2?'&waypoints='+n.slice(1,-1).map(q).join('%7C'):'')+'&travelmode=transit'}
 
 /* ---------- views ---------- */
 function vFlights(){
@@ -297,8 +327,9 @@ function vDays(){
         h('div',{class:'row',style:'flex-wrap:wrap'},x.mode&&MODES[x.mode]?h('span',{class:'tag '+x.mode,text:MODES[x.mode]}):null,x.stay?h('span',{class:'muted',text:'停留 '+x.stay+' 分'}):null),
         h('div',{class:'nm',text:x.place||'未命名景點'}),
         x.note?h('div',{class:'muted',text:x.note}):null,
-        h('div',null,h('span',{class:'chip',text:whoText(x.who)})))));
+        h('div',null,h('span',{class:'chip',text:whoText(x.who)}),x.place?mapLink(mapUrl(x),'📍 地圖'):null))));
   });
+  const ru=routeUrl(xs);if(ru)wrap.append(h('div',{style:'margin:0 0 12px'},mapLink(ru,'🗺 整天路線（Google 地圖）')));
   wrap.append(tl);return wrap;
 }
 function editStay(d){
@@ -311,17 +342,35 @@ function editItem(id){
   sheet(id?'編輯行程':'新增行程',[
     {k:'day',label:'日期',type:'date'},{k:'time',label:'時間',type:'time'},
     {k:'place',label:'景點／活動'},
+    {k:'map',label:'地圖連結（選填；沒填會自動用景點名稱搜尋）',type:'url',ph:'貼上 Google 地圖分享連結'},
     {k:'mode',label:'交通方式',type:'seg',opts:Object.entries(MODES)},
     {k:'stay',label:'預計停留時間（分鐘）',type:'number'},
     {k:'who',label:'參加旅伴',type:'chips',opts:PEOPLE.map(p=>[p,p]),hint:'不選＝全員'},
     {k:'note',label:'備註',type:'textarea'}
-  ],x,{validate:o=>!o.place?'請填寫景點':!o.day?'請選擇日期':null,
+  ],x,{validate:o=>!o.place?'請填寫景點':!o.day?'請選擇日期':(o.map&&!/^https?:\/\//i.test(o.map))?'地圖連結需以 https:// 開頭':null,
     onSave:o=>{put('items',id||uid(),o);if(dateList().includes(o.day))ui.day=o.day},onDelete:id?()=>del('items',id):null});
 }
 
 /* ---- expenses ---- */
 const exps=()=>[...store.expenses.entries()].map(([id,e])=>({id,...e})).sort((a,b)=>(b.date||'').localeCompare(a.date||'')||(b.ts||0)-(a.ts||0));
-const twd=e=>{const r=rateOf(e.cur);return r?e.amount*r:null};
+/* 每筆花費「記下當下匯率與台幣金額」(rate/twd)，之後匯率變動不會讓舊帳跳動；舊資料沒有快照時才用目前匯率 */
+const twd=e=>{if(e.cur==='TWD')return Math.round(e.amount);if(e.twd!=null)return e.twd;const r=rateOf(e.cur);return r?Math.round(e.amount*r):null};
+/* 統計與分帳共用同一份計算，兩邊數字一定一致；分攤餘數逐一分配，確保 已付合計 = 應分攤合計 */
+function ledger(E){
+  const L={total:0,miss:0,bad:0,by:{},byCur:{},paid:{},owed:{}};
+  PEOPLE.forEach(p=>{L.paid[p]=0;L.owed[p]=0});
+  E.forEach(e=>{
+    L.byCur[e.cur]=(L.byCur[e.cur]||0)+e.amount;
+    const t=twd(e);if(t==null){L.miss++;return}
+    if(!PEOPLE.includes(e.payer)){L.bad++;return}
+    const sp=(e.split&&e.split.length?e.split:PEOPLE).filter(p=>PEOPLE.includes(p));const mem=PEOPLE.filter(p=>(sp.length?sp:PEOPLE).includes(p));
+    L.total+=t;const c=CATS.includes(e.cat)?e.cat:'其他';L.by[c]=(L.by[c]||0)+t;L.paid[e.payer]+=t;
+    const base=Math.floor(t/mem.length);let rem=t-base*mem.length;
+    mem.forEach(p=>{L.owed[p]+=base+(rem-->0?1:0)});
+  });
+  return L;
+}
+const skipNote=L=>(L.miss||L.bad)?h('div',{class:'muted',style:'margin-top:6px',text:[L.miss?L.miss+' 筆缺匯率':'',L.bad?L.bad+' 筆沒有指定付款人':''].filter(Boolean).join('、')+' 未計入（統計與分帳相同）'}):null;
 function vMoney(){
   const wrap=h('div');
   wrap.append(h('div',{class:'seg'},[['list','明細'],['stat','統計'],['split','分帳']].map(([k,l])=>h('button',{class:ui.acct===k?'on':'',text:l,onclick:()=>{ui.acct=k;render()}}))));
@@ -334,55 +383,53 @@ function vMoney(){
       card.append(h('div',{class:'exp',onclick:()=>editExp(e.id)},
         h('div',{class:'cat',text:(e.cat||'其').slice(0,1)}),
         h('div',{style:'min-width:0'},h('div',{style:'font-weight:700',text:e.item||'未命名'}),h('div',{class:'muted',text:e.date+'｜'+(e.payer||'?')+' 付｜分攤 '+whoText(e.split)})),
-        h('div',{class:'amt'},h('div',{text:money(e.amount,e.cur)}),e.cur!=='TWD'?h('div',{class:'muted',text:t==null?'缺匯率':'≈ '+money(Math.round(t),'TWD')}):null)));
+        h('div',{class:'amt'},h('div',{text:t==null?'缺匯率':money(t,'TWD')}),e.cur!=='TWD'?h('div',{class:'muted',text:money(e.amount,e.cur)+(e.rate?' @'+rf(e.rate):'')}):null)));
     });wrap.append(card);
   }else if(ui.acct==='stat'){wrap.append(...vStat(E))}
   else wrap.append(...vSplit(E));
   return wrap;
 }
 function rateCard(){
-  const m=meta();const need=[...new Set(exps().map(e=>e.cur))].filter(c=>c!=='TWD');
-  const cur=['KRW','USD'];
-  return h('div',{class:'card flat'},
-    h('div',{class:'row spread'},h('b',{text:'匯率（1 外幣 = ? 台幣）'}),sample?h('button',{class:'btn sm',onclick:fetchRate,text:'查韓元匯率'}):null),
-    h('div',{class:'row',style:'margin-top:8px'},cur.map(c=>{const i=h('input',{type:'number',inputmode:'decimal',step:'any',placeholder:c,style:'padding:5px 8px'});i.value=(m.rates||{})[c]||'';i.addEventListener('change',()=>saveMeta({rates:Object.assign({},m.rates,{[c]:+i.value||0,TWD:1})}));return h('label',{class:'row',style:'flex:1'},h('b',{text:c}),i)})),
-    need.some(c=>!rateOf(c))?h('div',{class:'muted',style:'margin-top:6px',text:'尚未設定匯率的幣別不會計入台幣總計。匯率請以實際刷卡／換匯為準。'}):null);
-}
-async function fetchRate(){
-  try{
-    const lim=await sample.limits();if(!lim.webSearch){toast('目前環境不支援網路查詢，請手動輸入');return}
-    toast('查詢中…');
-    const r=await sample.json('請上網查詢目前 1 韓元(KRW) 兌換新台幣(TWD) 的匯率，只回傳 JSON：{"rate":數字,"source":"來源名稱","asOf":"資料時間"}。查不到就回 {"rate":null}。不可估算。',{webSearch:true,cache:false});
-    if(!r||!r.rate){toast('查不到匯率，請手動輸入');return}
-    saveMeta({rates:Object.assign({},meta().rates,{KRW:+r.rate,TWD:1})});toast('KRW = '+r.rate+' TWD（'+(r.source||'網路')+' '+(r.asOf||'')+'），請自行核對');
-  }catch(e){toast('查詢失敗：'+(e&&e.message||'請手動輸入')) }
+  const m=meta();const a=auto;
+  const box=h('div',{class:'card flat'},
+    h('div',{class:'row spread'},h('b',{text:'匯率（1 外幣 = ? 台幣）'}),h('button',{class:'btn sm',onclick:async()=>{await loadRates();toast(auto?'已更新匯率':'抓不到匯率，請手動輸入')},text:'更新匯率'})),
+    h('div',{class:'muted',style:'margin-top:4px',text:a&&a.updated?'臺灣銀行牌告賣出價（現金／即期取較高），更新於 '+a.updated:'尚未取得自動匯率，請先手動輸入備用匯率'}));
+  ['KRW','USD'].forEach(c=>{
+    const ar=autoRate(c);
+    const i=h('input',{type:'number',inputmode:'decimal',step:'any',placeholder:ar?'自動':'手動',style:'padding:5px 8px'});
+    i.value=(m.rates||{})[c]||'';
+    i.addEventListener('change',()=>saveMeta({rates:Object.assign({},meta().rates,{[c]:+i.value||0,TWD:1})}));
+    box.append(h('div',{class:'row',style:'margin-top:8px'},h('b',{style:'width:42px',text:c}),
+      h('span',{style:'flex:1;font-weight:900',text:ar?'= NT$ '+rf(ar):(rateOf(c)?'= NT$ '+rf(rateOf(c))+'（手動）':'未設定')}),
+      h('label',{class:'row',style:'width:46%'},h('span',{class:'muted',text:'備用'}),i)));
+  });
+  return box;
 }
 function vStat(E){
-  let total=0,miss=0;const by={};const byCur={};
-  E.forEach(e=>{byCur[e.cur]=(byCur[e.cur]||0)+e.amount;const t=twd(e);if(t==null){miss++;return}total+=t;by[e.cat]=(by[e.cat]||0)+t});
-  const mx=Math.max(1,...Object.values(by));
+  const L=ledger(E);const mx=Math.max(1,...Object.values(L.by));
   const out=[];
-  out.push(h('div',{class:'card'},h('div',{class:'muted',text:'合計（台幣，已換算）'}),h('div',{class:'big-n',text:money(Math.round(total),'TWD')}),
-    miss?h('div',{class:'muted',text:miss+' 筆缺匯率未計入'}):null,
-    h('div',{style:'margin-top:6px'},Object.entries(byCur).map(([c,v])=>h('span',{class:'chip',text:c+' '+nf.format(v)})))));
-  out.push(h('h2',{text:'依分類'}));
+  out.push(h('div',{class:'card'},h('div',{class:'muted',text:'合計（台幣，已換算）'}),h('div',{class:'big-n',text:money(L.total,'TWD')}),skipNote(L),
+    h('div',{style:'margin-top:6px'},Object.entries(L.byCur).map(([c,v])=>h('span',{class:'chip',text:c+' '+nf.format(v)})))));
+  out.push(h('h2',{text:'依分類（NT$）'}));
   const c=h('div',{class:'card'});
-  CATS.forEach(k=>{const v=by[k]||0;c.append(h('div',{style:'margin:8px 0'},h('div',{class:'row spread'},h('b',{text:k}),h('span',{text:money(Math.round(v),'TWD')+(total?'（'+Math.round(v/total*100)+'%）':'')})),h('div',{class:'bar'},h('i',{style:'width:'+(v/mx*100)+'%'}))))});
-  out.push(c);return out;
+  [...CATS,...(L.by['其他']&&!CATS.includes('其他')?['其他']:[])].forEach(k=>{const v=L.by[k]||0;c.append(h('div',{style:'margin:8px 0'},h('div',{class:'row spread'},h('b',{text:k}),h('span',{text:money(v,'TWD')+(L.total?'（'+Math.round(v/L.total*100)+'%）':'')})),h('div',{class:'bar'},h('i',{style:'width:'+(v/mx*100)+'%'}))))});
+  out.push(c);
+  out.push(h('h2',{text:'每人已付（NT$）'}));
+  out.push(h('div',{class:'card'},PEOPLE.map(p=>h('div',{class:'row spread',style:'padding:4px 0'},h('b',{text:p}),h('span',{text:money(L.paid[p],'TWD')})))));
+  return out;
 }
 function vSplit(E){
-  const paid={},owed={};PEOPLE.forEach(p=>{paid[p]=0;owed[p]=0});let miss=0;
-  E.forEach(e=>{const t=twd(e);if(t==null){miss++;return}const sp=(e.split&&e.split.length?e.split:PEOPLE).filter(p=>PEOPLE.includes(p));if(!sp.length||!PEOPLE.includes(e.payer))return;paid[e.payer]+=t;sp.forEach(p=>owed[p]+=t/sp.length)});
-  const net=PEOPLE.map(p=>({p,n:Math.round(paid[p]-owed[p])}));
+  const L=ledger(E);const paid=L.paid,owed=L.owed;
+  const net=PEOPLE.map(p=>({p,n:paid[p]-owed[p]}));
   const cr=net.filter(x=>x.n>0).map(x=>({...x})).sort((a,b)=>b.n-a.n),dr=net.filter(x=>x.n<0).map(x=>({p:x.p,n:-x.n})).sort((a,b)=>b.n-a.n);
   const tx=[];let i=0,j=0;while(i<dr.length&&j<cr.length){const a=Math.min(dr[i].n,cr[j].n);if(a>0)tx.push([dr[i].p,cr[j].p,a]);dr[i].n-=a;cr[j].n-=a;if(dr[i].n<=0)i++;if(cr[j].n<=0)j++}
   const out=[];
   out.push(h('div',{class:'card'},h('b',{text:'誰要付給誰（台幣）'}),
     tx.length?tx.map(([a,b,m])=>h('div',{class:'xfer'},h('span',{text:a}),h('span',{text:'→'}),h('span',{text:b}),h('span',{class:'amt',text:money(m,'TWD')}))):h('div',{class:'muted',style:'padding:8px 0',text:E.length?'目前不需要互相轉帳。':'還沒有花費可以分帳。'}),
-    miss?h('div',{class:'muted',text:miss+' 筆缺匯率未計入，請先到上方設定匯率。'}):null));
+    skipNote(L)));
   const t=h('table',{class:'t'},h('tr',null,['成員','已付','應分攤','淨額'].map(x=>h('th',{text:x}))),
-    PEOPLE.map(p=>h('tr',null,h('td',{text:p}),h('td',{text:nf.format(Math.round(paid[p]))}),h('td',{text:nf.format(Math.round(owed[p]))}),h('td',{style:'font-weight:900',text:(paid[p]-owed[p]>=0?'+':'')+nf.format(Math.round(paid[p]-owed[p]))}))));
-  out.push(h('div',{class:'card'},h('b',{text:'每人收支（NT$）'}),t,h('div',{class:'muted',style:'margin-top:6px',text:'淨額為正＝應收回；為負＝應付出。每筆花費預設四人均分，可在該筆指定分攤者。'})));
+    PEOPLE.map(p=>h('tr',null,h('td',{text:p}),h('td',{text:nf.format(paid[p])}),h('td',{text:nf.format(owed[p])}),h('td',{style:'font-weight:900',text:(paid[p]-owed[p]>=0?'+':'')+nf.format(paid[p]-owed[p])}))));
+  out.push(h('div',{class:'card'},h('b',{text:'每人收支（NT$）'}),t,h('div',{class:'muted',style:'margin-top:6px',text:'總額 '+money(L.total,'TWD')+'（與統計相同）。淨額為正＝應收回；為負＝應付出。每筆花費預設四人均分，可在該筆指定分攤者。'})));
   return out;
 }
 function editExp(id){
@@ -391,7 +438,7 @@ function editExp(id){
   const camera=h('div',{class:'card flat',style:'margin:8px 0 0'},
     h('div',{class:'row spread'},h('b',{text:'拍照辨識收據'}),h('label',{class:'btn sm',style:'cursor:pointer'},'拍照／選圖',h('input',{type:'file',accept:'image/*',capture:'environment',style:'display:none',onchange:ev=>ocr(ev.target.files[0],ev.target)}))),
     (hint=h('div',{class:'muted',text:sample?'辨識結果會自動帶入下方欄位，請務必自行核對。':'目前環境無法使用辨識，請手動輸入。'})));
-  let S;
+  let upd=()=>{};
   async function ocr(file,inp){
     if(!file||!sample)return;hint.textContent='辨識中…';
     try{
@@ -405,19 +452,31 @@ function editExp(id){
       if(r.currency&&CUR.includes(r.currency))S.ctl.cur_set(r.currency);if(r.category&&CATS.includes(r.category))S.ctl.cat_set(r.category);
       hint.textContent='已帶入：'+(label||'—')+(r.total!=null?'，總額 '+(r.currency||'')+' '+r.total:'')+(r.currency&&!CUR.includes(r.currency)?'（幣別 '+r.currency+' 不在選單內，請確認）':'')+'。請核對後儲存。'+(names.length>3?' 品項共 '+names.length+' 項，可貼進「備註」。':'');
     }catch(err){hint.textContent='辨識失敗：'+(err&&err.message||'請手動輸入')}
-    inp.value='';
+    upd();inp.value='';
   }
+  const pv=h('div',{class:'card flat',style:'margin:8px 0 0;font-weight:700'});
   S=sheet(id?'編輯花費':'新增花費',[
     ...(sample?[{node:camera}]:[]),
     {k:'date',label:'日期',type:'date'},{k:'item',label:'項目'},
     {k:'amount',label:'金額',type:'number'},
     {k:'cur',label:'幣別',type:'seg',opts:CUR.map(c=>[c,c])},
+    {node:pv},
     {k:'cat',label:'分類',type:'seg',opts:CATS.map(c=>[c,c])},
     {k:'payer',label:'誰付的',type:'seg',opts:PEOPLE.map(p=>[p,p])},
     {k:'split',label:'分攤者',type:'chips',opts:PEOPLE.map(p=>[p,p]),hint:'不選＝四人均分'},
     {k:'note',label:'備註',type:'textarea'}
-  ],e,{validate:o=>!o.item?'請填寫項目':(o.amount===''||!(o.amount>0))?'請填寫金額':!o.date?'請選擇日期':null,
-    onSave:o=>{put('expenses',id||uid(),Object.assign({},o,{ts:(e&&e.ts)||Date.now()}))},onDelete:id?()=>del('expenses',id):null});
+  ],e,{validate:o=>!o.item?'請填寫項目':(o.amount===''||!(o.amount>0))?'請填寫金額':!o.date?'請選擇日期':(o.cur!=='TWD'&&!rateOf(o.cur)&&!(e&&e.twd!=null&&e.cur===o.cur))?'尚無 '+o.cur+' 匯率，請先更新匯率或手動輸入備用匯率':null,
+    onSave:o=>{
+      const same=e&&e.twd!=null&&e.cur===o.cur&&+e.amount===+o.amount;
+      const r=o.cur==='TWD'?1:rateOf(o.cur);
+      const snap=same?{rate:e.rate,twd:e.twd}:{rate:r,twd:Math.round(o.amount*r)};
+      put('expenses',id||uid(),Object.assign({},o,snap,{ts:(e&&e.ts)||Date.now()}))},onDelete:id?()=>del('expenses',id):null});
+  /* 輸入金額／切換幣別時，即時顯示換算後的台幣 */
+  upd=()=>{
+    const a=+S.ctl.amount(),c=S.ctl.cur(),r=c==='TWD'?1:rateOf(c);
+    pv.textContent=!(a>0)?'輸入金額後，這裡會顯示換算後的台幣':c==='TWD'?'NT$ '+nf.format(a):r?'≈ NT$ '+nf.format(Math.round(a*r))+'（1 '+c+' = '+rf(r)+' TWD，賣出價）':'尚無 '+c+' 匯率，請先更新匯率或手動輸入備用匯率';
+  };
+  const go=()=>setTimeout(upd);S.root.addEventListener('input',go);S.root.addEventListener('click',go);upd();
 }
 function shrink(file){return new Promise((res,rej)=>{const im=new Image();const u=URL.createObjectURL(file);im.onload=()=>{const s=Math.min(1,1400/Math.max(im.width,im.height));const c=document.createElement('canvas');c.width=Math.round(im.width*s);c.height=Math.round(im.height*s);c.getContext('2d').drawImage(im,0,0,c.width,c.height);URL.revokeObjectURL(u);c.toBlob(b=>b?res(b):rej(new Error('圖片處理失敗')),'image/jpeg',.82)};im.onerror=()=>rej(new Error('無法讀取圖片'));im.src=u})}
 
@@ -453,16 +512,16 @@ function cloudNode(){
   const draw2=()=>{
     box.replaceChildren(h('b',{text:'雲端即時同步（建議）'}));
     if(cOK()){
-      box.append(h('div',{class:'muted',style:'margin:4px 0 8px',text:'已開啟：所有拿到邀請連結的人，編輯後約 6 秒內互相看到。請只傳給旅伴，知道連結的人都能修改。'}),
+      box.append(h('div',{class:'muted',style:'margin:4px 0 8px',text:'已開啟：所有拿到邀請連結的人，編輯後約 1～2 秒內即時互相看到。請只傳給旅伴，知道連結的人都能修改。'}),
         h('div',{class:'row',style:'flex-wrap:wrap'},
           h('button',{class:'btn sm dark',onclick:async()=>{const t=inviteLink();const ta=h('textarea',{style:'position:fixed;opacity:0'});ta.value=t;document.body.append(ta);const ok=await copyText(t,ta);ta.remove();toast(ok?'邀請連結已複製':'複製失敗')},text:'複製邀請連結'}),
           navigator.share?h('button',{class:'btn sm',onclick:()=>navigator.share({title:'首爾旅遊手帳',url:inviteLink()}).catch(()=>{}),text:'傳給旅伴'}):null,
           h('button',{class:'btn sm',onclick:()=>cloudPull().then(()=>toast('已更新')),text:'立即更新'}),
-          h('button',{class:'btn sm danger',onclick:()=>{if(confirm('關閉後這台手機不再同步（資料仍保留在本機）。確定？')){cloud=null;ls.set('seoul:sync',null);mode='local';draw();draw2()}},text:'關閉'})));
+          h('button',{class:'btn sm danger',onclick:()=>{if(confirm('關閉後這台手機不再同步（資料仍保留在本機）。確定？')){cloud=null;ls.set('seoul:sync',null);if(es){es.close();es=null}mode='local';draw();draw2()}},text:'關閉'})));
     }else{
       const u=h('input',{type:'url',placeholder:'https://xxxx-default-rtdb.firebasedatabase.app',value:DEFAULT_DB});
       box.append(h('div',{class:'muted',style:'margin:4px 0 8px',text:'貼上 Firebase Realtime Database 的網址，開啟後就能產生邀請連結給旅伴。'}),u,
-        h('div',{style:'margin-top:8px'},h('button',{class:'btn sm dark',onclick:()=>{const v=u.value.trim();if(!/^https:\/\/[^\s]+$/.test(v)){toast('請貼上 https:// 開頭的資料庫網址');return}cloud={u:v.replace(/\/+$/,''),k:rnd()};ls.set('seoul:sync',cloud);mode='syncing';cloudPull();draw();draw2();toast('已開啟，請複製邀請連結給旅伴')},text:'開啟雲端同步'})));
+        h('div',{style:'margin-top:8px'},h('button',{class:'btn sm dark',onclick:()=>{const v=u.value.trim();if(!okDB(v)){toast('網址格式不對，應為 https://xxxx-default-rtdb.…firebasedatabase.app（不能有 … 或 ...）');return}cloud={u:v.replace(/\/+$/,''),k:rnd()};ls.set('seoul:sync',cloud);mode='syncing';cloudPull();cloudStream();draw();draw2();toast('已開啟，請複製邀請連結給旅伴')},text:'開啟雲端同步'})));
     }
   };
   draw2();return box;
