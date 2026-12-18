@@ -390,19 +390,36 @@ function vMoney(){
   return wrap;
 }
 function rateCard(){
-  const m=meta();const a=auto;
-  const box=h('div',{class:'card flat'},
-    h('div',{class:'row spread'},h('b',{text:'匯率（1 外幣 = ? 台幣）'}),h('button',{class:'btn sm',onclick:async()=>{await loadRates();toast(auto?'已更新匯率':'抓不到匯率，請手動輸入')},text:'更新匯率'})),
-    h('div',{class:'muted',style:'margin-top:4px',text:a&&a.updated?'臺灣銀行牌告賣出價（現金／即期取較高），更新於 '+a.updated:'尚未取得自動匯率，請先手動輸入備用匯率'}));
+  const m=meta();const a=auto;const kr=rateOf('KRW');
+  const box=h('div',{class:'card flat'});
+  const nfi=n=>nf.format(Math.round(n));
+  const head=h('div',{class:'row spread'},h('b',{text:'台幣 ⇄ 韓元 換算'}),h('button',{class:'btn sm',onclick:async()=>{await loadRates();toast(auto?'已更新匯率':'抓不到匯率，請手動輸入')},text:'更新匯率'}));
+  box.append(head);
+  if(!kr){
+    box.append(h('div',{class:'muted',style:'margin-top:6px',text:'尚未取得韓元匯率，請按「更新匯率」，或在下方輸入備用匯率。'}));
+  }else{
+    const tw=h('input',{type:'number',inputmode:'decimal',step:'any',placeholder:'台幣'});
+    const kw=h('input',{type:'number',inputmode:'decimal',step:'any',placeholder:'韓元'});
+    tw.addEventListener('input',()=>{kw.value=tw.value===''?'':Math.round(+tw.value/kr)});
+    kw.addEventListener('input',()=>{tw.value=kw.value===''?'':Math.round(+kw.value*kr)});
+    box.append(
+      h('div',{class:'row',style:'margin-top:8px'},
+        h('label',{class:'row',style:'flex:1'},h('b',{text:'NT$'}),tw),h('span',{style:'font-weight:900',text:'⇄'}),h('label',{class:'row',style:'flex:1'},h('b',{text:'₩'}),kw)),
+      h('div',{class:'muted',style:'margin-top:6px',text:[1000,3000,5000,10000].map(n=>'NT$'+nfi(n)+' ≈ ₩'+nfi(n/kr)).join('　')}),
+      h('div',{class:'muted',style:'margin-top:2px',text:[10000,30000,50000,100000].map(n=>'₩'+nfi(n)+' ≈ NT$'+nfi(n*kr)).join('　')}));
+  }
+  const dt=h('details',{style:'margin-top:8px'},h('summary',{class:'muted',style:'cursor:pointer',text:(a&&a.updated?'臺銀賣出價，更新於 '+a.updated:'匯率來源')+'｜備用匯率'}));
+  dt.append(h('div',{class:'muted',style:'margin:6px 0',text:'自動匯率抓不到時才會使用備用匯率（1 外幣 = ? 台幣）。'}));
   ['KRW','USD'].forEach(c=>{
     const ar=autoRate(c);
     const i=h('input',{type:'number',inputmode:'decimal',step:'any',placeholder:ar?'自動':'手動',style:'padding:5px 8px'});
     i.value=(m.rates||{})[c]||'';
     i.addEventListener('change',()=>saveMeta({rates:Object.assign({},meta().rates,{[c]:+i.value||0,TWD:1})}));
-    box.append(h('div',{class:'row',style:'margin-top:8px'},h('b',{style:'width:42px',text:c}),
-      h('span',{style:'flex:1;font-weight:900',text:ar?'= NT$ '+rf(ar):(rateOf(c)?'= NT$ '+rf(rateOf(c))+'（手動）':'未設定')}),
-      h('label',{class:'row',style:'width:46%'},h('span',{class:'muted',text:'備用'}),i)));
+    dt.append(h('div',{class:'row',style:'margin-top:6px'},h('b',{style:'width:42px',text:c}),
+      h('span',{style:'flex:1',text:ar?'自動 '+rf(ar):(rateOf(c)?'手動 '+rf(rateOf(c)):'未設定')}),
+      h('label',{class:'row',style:'width:44%'},h('span',{class:'muted',text:'備用'}),i)));
   });
+  box.append(dt);
   return box;
 }
 function vStat(E){
